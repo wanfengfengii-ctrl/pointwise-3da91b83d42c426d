@@ -14,6 +14,14 @@ class NotFound(WorkshopError):
     status = 404
 
 
+class Conflict(WorkshopError):
+    status = 409
+
+
+class Unavailable(WorkshopError):
+    status = 503
+
+
 def connect(database):
     db = sqlite3.connect(database, isolation_level=None, timeout=5)
     db.row_factory = sqlite3.Row

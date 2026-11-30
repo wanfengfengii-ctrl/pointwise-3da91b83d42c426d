@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from html import escape
 
 from browser.adjustment_forms import proof_url, render_nudge_forms, render_turn_form, render_undo_form
+from browser.push_view import push_form
 from browser.wall_view import render_board_axes, render_wall_axes, render_wall_points
 from mount.action_log import count_actions, current_actions
 from mount.workbench import ProofState, load_proof
@@ -84,5 +85,6 @@ def render_proof(view, *, error=None):
         contents.append(render_turn_form(proof))
         contents.extend(render_undo_form(proof, turn) for turn in view.turns)
         contents.append(render_nudge_forms(proof))
+        contents.append(push_form(proof.key, proof.action_id))
     contents.append(_freeze_form(proof))
     return f'<article id="proof" {attrs}>{"".join(contents)}</article>'

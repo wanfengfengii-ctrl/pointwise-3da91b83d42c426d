@@ -5,7 +5,10 @@ import re
 from mount.adjustments import nudge_marker
 from mount.placement import place_board, turn_board
 from mount.undo import undo_turn
+from obstacles.rectangles import WallRect
 from patterns.catalog import register_pattern
+from transport.orders import issue_push_order
+from transport.sealing import apply_seal
 from workshop_db import BadRequest, NotFound
 
 
@@ -83,3 +86,26 @@ def submit_nudge(db, proof_key, fields):
 def submit_undo(db, proof_key, fields):
     number = resource_number(required_field(fields, 'turn'), '转向')
     return undo_turn(db, proof_key, number)
+
+
+def submit_push(db, proof_key, fields):
+    end_x = integer_field(fields, 'end_x')
+    end_y = integer_field(fields, 'end_y')
+    action = resource_number(required_field(fields, 'action'), '动作号')
+    return issue_push_order(db, proof_key, end_x, end_y, action)
+
+
+def submit_seal(db, fields):
+    wall_key = required_field(fields, 'wall')
+    left = integer_field(fields, 'left')
+    bottom = integer_field(fields, 'bottom')
+    right = integer_field(fields, 'right')
+    top = integer_field(fields, 'top')
+    rect = WallRect(left, bottom, right, top)
+    return apply_seal(db, wall_key, rect)
+
+
+def submit_seal_check(db, fields):
+    from transport.sealing import check_seal
+    number = resource_number(required_field(fields, 'number'), '封墙号')
+    return check_seal(db, number)

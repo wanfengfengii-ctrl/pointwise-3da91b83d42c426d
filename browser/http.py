@@ -4,23 +4,29 @@ from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from browser.adjustment_forms import proof_url
+from browser.api import handle_api_get, handle_api_post, json_response
 from browser.proof_view import get_proof_view, render_proof
+from browser.push_view import (render_order, render_orders_table, render_seal,
+                               render_wall_seals)
 from browser.submit import (required_field, resource_number, submit_nudge, submit_pattern,
-                            submit_place, submit_turn, submit_undo)
+                            submit_place, submit_push, submit_seal, submit_seal_check, submit_turn,
+                            submit_undo)
 from browser.wall_view import render_wall_points
 from mount.action_log import init_action_log
 from mount.placement import place_board
 from mount.workbench import ensure_proof, init_workbench, list_proofs
 from obstacles.rectangles import WallRect
-from obstacles.wall import ensure_wall, init_walls
+from obstacles.wall import ensure_wall, init_walls, list_walls, load_wall
 from patterns.catalog import get_pattern_revision, register_pattern
 from patterns.revisions import init_patterns
 from sheets.freeze import freeze_sheet
 from sheets.readback import read_sheet
 from sheets.register import init_sheet_register
+from transport.orders import init_orders, list_wall_orders, load_order
+from transport.sealing import init_seals, list_seals, load_seal
 from workshop_db import BadRequest, NotFound, WorkshopError, connect, transaction
 
 
@@ -49,6 +55,8 @@ def initialize_workshop(database):
         init_workbench(db)
         init_action_log(db)
         init_sheet_register(db)
+        init_orders(db)
+        init_seals(db)
         revisions = {}
         for entry in sample['patterns']:
             revisions[entry['key']] = register_pattern(
@@ -77,8 +85,18 @@ def _document(title, body):
 def _index(db):
     links = ''.join(f'<li><a href="{proof_url(key)}">{escape(title)}</a></li>'
                     for key, title in list_proofs(db))
+    wall_links = ''.join(
+        f'<li><a href="/wall/{quote(key, safe="")}">{escape(name)}</a></li>'
+        for key, name in list_walls(db)
+    )
     return ('<h1>展墙挂装工作台</h1>'
-            f'<h2>校样</h2><ul>{links}</ul><h2>登记板样版</h2>'
+            f'<h2>校样</h2><ul>{links}</ul>'
+            f'<h2>墙面台封墙</h2><ul>{wall_links}</ul>'
+            '<form method="get" action="/orders"><label>运板单号 '
+            '<input name="number" type="number" min="1" required></label><button>查运板单</button></form>'
+            '<form method="get" action="/wall/seals"><label>封墙号 '
+            '<input name="number" type="number" min="1" required></label><button>查封墙</button></form>'
+            '<h2>登记板样版</h2>'
             '<form method="post" action="/patterns"><label>板名 <input name="name" required></label>'
             '<label>板宽（mm） <input name="width" type="number" min="1" required></label>'
             '<label>板高（mm） <input name="height" type="number" min="1" required></label>'
@@ -123,6 +141,30 @@ def _fields(text):
     return {key: values[0] for key, values in parsed.items()}
 
 
+def _wall_page(db, wall_key):
+    wall = load_wall(db, wall_key)
+    zones = '、'.join(str(area) for area in wall.blocked) if wall.blocked else '无'
+    options = ''.join(f'<option value="{escape(key)}">{escape(name)}</option>'
+                      for key, name in list_walls(db))
+    seal_form = (
+        '<form method="post" action="/wall/seals"><fieldset><legend>申请一次矩形封墙</legend>'
+        f'<label>墙面 <select name="wall" required><option value="{escape(wall.key)}" selected>'
+        f'{escape(wall.name)}</option>{options}</select></label>'
+        '<label>左 <input name="left" type="number" step="1" required></label>'
+        '<label>下 <input name="bottom" type="number" step="1" required></label>'
+        '<label>右 <input name="right" type="number" step="1" required></label>'
+        '<label>上 <input name="top" type="number" step="1" required></label>'
+        '<button>申请封墙</button></fieldset></form>'
+    )
+    orders = render_orders_table(list_wall_orders(db, wall.key), '本墙运板单')
+    seals = render_wall_seals(list_seals(db, wall.key))
+    body = (f'<h1>{escape(wall.name)}</h1>'
+            f'<article id="wall" data-wall="{escape(wall.key)}">'
+            f'<p>墙范围 {escape(str(wall.bounds))}　当前禁用区 {escape(zones)}</p>'
+            f'{seal_form}{seals}{orders}</article>')
+    return 200, wall.name, body
+
+
 class WorkshopHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         if self.server.log_requests:
@@ -155,6 +197,12 @@ class WorkshopHandler(BaseHTTPRequestHandler):
     def _get(self, db, parts, query):
         if not parts:
             return 200, '展墙挂装工作台', _index(db)
+        if parts[0] == 'api':
+            result = handle_api_get(db, parts)
+            if result is not None:
+                status, payload = result
+                return ('json', status, payload)
+            raise NotFound('找不到同步接口')
         if len(parts) == 2 and parts[0] == 'patterns':
             revision = get_pattern_revision(db, resource_number(parts[1], '板样版'))
             return 200, revision.name, _revision_page(revision)
@@ -165,14 +213,36 @@ class WorkshopHandler(BaseHTTPRequestHandler):
             raw = parts[1] if len(parts) == 2 else required_field(_fields(query), 'number')
             sheet = read_sheet(db, resource_number(raw, '挂装图'))
             return 200, sheet.name, _sheet_page(sheet)
+        if parts[0] == 'orders' and len(parts) in (1, 2):
+            raw = parts[1] if len(parts) == 2 else required_field(_fields(query), 'number')
+            order = load_order(db, resource_number(raw, '运板单'))
+            return 200, f'运板单 {order.number}', render_order(order)
+        if parts[0] == 'wall' and len(parts) == 2 and parts[1] != 'seals':
+            return _wall_page(db, unquote(parts[1]))
+        if parts[:2] == ['wall', 'seals'] and len(parts) in (2, 3):
+            raw = parts[2] if len(parts) == 3 else required_field(_fields(query), 'number')
+            seal = load_seal(db, resource_number(raw, '封墙号'))
+            return 200, f'封墙号 {seal.number}', render_seal(seal)
         raise NotFound('找不到页面')
 
     def _post(self, db, parts, fields):
+        if parts and parts[0] == 'api':
+            result = handle_api_post(db, parts, fields)
+            if result is not None:
+                status, payload = result
+                return ('json', status, payload)
+            raise NotFound('找不到同步接口')
         if parts == ['patterns']:
             revision = submit_pattern(db, fields)
             return 201, revision.name, _revision_page(revision)
+        if parts == ['wall', 'seals']:
+            seal = submit_seal(db, fields)
+            return 201, f'封墙号 {seal.number}', render_seal(seal)
+        if parts == ['wall', 'seals', 'check']:
+            seal = submit_seal_check(db, fields)
+            return 200, f'封墙号 {seal.number}', render_seal(seal)
         operations = {'place': submit_place, 'turn': submit_turn, 'nudge': submit_nudge,
-                      'undo': submit_undo}
+                      'undo': submit_undo, 'push': submit_push}
         if len(parts) != 3 or parts[0] != 'proofs':
             raise NotFound('找不到提交入口')
         _, key, operation = parts
@@ -182,17 +252,20 @@ class WorkshopHandler(BaseHTTPRequestHandler):
             if operation == 'freeze':
                 sheet = freeze_sheet(db, key, required_field(fields, 'name'))
                 return 201, sheet.name, _sheet_page(sheet)
-            operations[operation](db, key, fields)
+            result = operations[operation](db, key, fields)
         except WorkshopError as exc:
             view = get_proof_view(db, key)
             return exc.status, view.proof.title, render_proof(view, error=exc)
+        if operation == 'push':
+            return 201, f'运板单 {result.number}', render_order(result)
         view = get_proof_view(db, key)
         return 200, view.proof.title, render_proof(view)
 
     def _handle(self, write):
+        target = urlsplit(self.path)
+        parts = [unquote(part) for part in target.path.split('/') if part]
+        is_api = bool(parts and parts[0] == 'api')
         try:
-            target = urlsplit(self.path)
-            parts = [unquote(part) for part in target.path.split('/') if part]
             fields = self._read_form() if write else None
             with closing(connect(self.server.database)) as db, transaction(db, write=write):
                 if write:
@@ -200,8 +273,14 @@ class WorkshopHandler(BaseHTTPRequestHandler):
                 else:
                     response = self._get(db, parts, target.query)
         except WorkshopError as exc:
+            if is_api:
+                json_response(self, exc.status, {'error': str(exc)})
+                return
             response = exc.status, '请求未办理', f'<h1>请求未办理</h1><p role="alert">{escape(str(exc))}</p>'
-        self._respond(*response)
+        if response[0] == 'json':
+            json_response(self, response[1], response[2])
+        else:
+            self._respond(*response)
 
     def do_GET(self):
         self._handle(write=False)
