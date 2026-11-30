@@ -1,0 +1,27 @@
+{
+  "patterns": [
+    {
+      "key": "wave",
+      "name": "潮线样板",
+      "width": 8,
+      "height": 4,
+      "markers": [{"code": "M", "x": 1, "y": 0}]
+    }
+  ],
+  "walls": [
+    {
+      "key": "gallery",
+      "name": "青禾展墙",
+      "bounds": [-10, -10, 30, 30],
+      "blocked": [[22, 11, 24, 13], [20, 9, 22, 12]]
+    }
+  ],
+  "proofs": [
+    {
+      "key": "work",
+      "title": "潮线挂装校样",
+      "placement": {"pattern": "wave", "wall": "gallery", "origin": [10, 10], "quarters": 0}
+    },
+    {"key": "empty", "title": "备用空校样"}
+  ]
+}
